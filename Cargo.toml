@@ -29,6 +29,8 @@ members = [
     "crates/pngflatten",
     "crates/pnggamma",
     "crates/dxf2png",
+    "crates/tif2png",
+    "crates/png2tif",
 ]
 
 [workspace.package]

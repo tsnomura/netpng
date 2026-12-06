@@ -1161,6 +1161,113 @@ pub fn write_jpeg(
 }
 
 // ---------------------------------------------------------------------------
+// TIFF bridge codec, shared by tif2png and png2tif
+// ---------------------------------------------------------------------------
+
+/// A decoded TIFF's first image, plus how many images (pages) the file
+/// holds in all.
+pub struct TiffRead {
+    pub image: Image,
+    pub pages: usize,
+}
+
+/// Decodes the first image (page) of a TIFF from `path` (a file, or `"-"`
+/// for stdin) into RGBA8. 16-bit, 1-bit, CMYK and grayscale sources are
+/// converted by the `image` crate, like every other input.
+pub fn read_tiff(path: &str) -> anyhow::Result<TiffRead> {
+    let mut bytes = Vec::new();
+    open_input(path)?
+        .read_to_end(&mut bytes)
+        .context("reading TIFF input")?;
+    let rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tiff)
+        .map_err(|e| anyhow::anyhow!("input is not a readable TIFF: {e}"))?
+        .to_rgba8();
+    Ok(TiffRead {
+        image: Image {
+            width: rgba.width(),
+            height: rgba.height(),
+            pixels: rgba.into_raw(),
+        },
+        pages: tiff_page_count(&bytes),
+    })
+}
+
+/// Counts the images in a TIFF's IFD chain; 1 if the chain can't be walked
+/// (the first image already decoded, so there is at least that one).
+fn tiff_page_count(bytes: &[u8]) -> usize {
+    let Ok(mut decoder) = tiff::decoder::Decoder::new(io::Cursor::new(bytes)) else {
+        return 1;
+    };
+    let mut pages = 1;
+    while decoder.more_images() && decoder.next_image().is_ok() {
+        pages += 1;
+    }
+    pages
+}
+
+/// TIFF compression for [`write_tiff`].
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum TiffCompression {
+    None,
+    Lzw,
+    Deflate,
+}
+
+/// Encodes `img` as a single-page TIFF. A fully opaque image is written as
+/// RGB; otherwise as RGBA with unassociated (straight) alpha, matching
+/// netpng's own pixels. LZW and Deflate use the horizontal predictor.
+fn encode_tiff(img: &Image, compression: TiffCompression) -> anyhow::Result<Vec<u8>> {
+    use tiff::encoder::{colortype, Compression, DeflateLevel, TiffEncoder};
+    use tiff::tags::{ExtraSamples, Predictor, Tag};
+
+    let (compression, predictor) = match compression {
+        TiffCompression::None => (Compression::Uncompressed, Predictor::None),
+        TiffCompression::Lzw => (Compression::Lzw, Predictor::Horizontal),
+        TiffCompression::Deflate => (
+            Compression::Deflate(DeflateLevel::Balanced),
+            Predictor::Horizontal,
+        ),
+    };
+    let mut out = io::Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut out)
+        .context("starting TIFF")?
+        .with_compression(compression)
+        .with_predictor(predictor);
+    let opaque = img.pixels.chunks_exact(4).all(|px| px[3] == 255);
+    if opaque {
+        let rgb: Vec<u8> = img
+            .pixels
+            .chunks_exact(4)
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect();
+        encoder
+            .write_image::<colortype::RGB8>(img.width, img.height, &rgb)
+            .context("encoding TIFF")?;
+    } else {
+        let mut image = encoder
+            .new_image::<colortype::RGBA8>(img.width, img.height)
+            .context("encoding TIFF")?;
+        // RGBA8 alone leaves the fourth sample's meaning unspecified; say
+        // it is straight alpha so readers don't treat it as premultiplied.
+        image
+            .encoder()
+            .write_tag(Tag::ExtraSamples, &[ExtraSamples::UnassociatedAlpha.to_u16()][..])
+            .context("encoding TIFF")?;
+        image.write_data(&img.pixels).context("encoding TIFF")?;
+    }
+    Ok(out.into_inner())
+}
+
+/// Writes `img` to `path` (a file, or `"-"` for stdout) as a single-page
+/// TIFF with the given `compression`.
+pub fn write_tiff(path: &str, img: &Image, compression: TiffCompression) -> anyhow::Result<()> {
+    let bytes = encode_tiff(img, compression)?;
+    let mut w = open_output(path)?;
+    w.write_all(&bytes)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // ICO bridge codec, shared by ico2png and png2ico
 // ---------------------------------------------------------------------------
 
@@ -1759,6 +1866,67 @@ mod tests {
         for (got, want) in rgb.iter().zip([128u8, 0, 127].iter()) {
             assert!(got.abs_diff(*want) <= 1, "got {rgb:?}");
         }
+    }
+
+    fn tiff_test_image(alpha: impl Fn(u32, u32) -> u8) -> Image {
+        let mut pixels = Vec::new();
+        for y in 0..20u32 {
+            for x in 0..30u32 {
+                pixels.extend_from_slice(&[(x * 8) as u8, (y * 12) as u8, 77, alpha(x, y)]);
+            }
+        }
+        Image {
+            width: 30,
+            height: 20,
+            pixels,
+        }
+    }
+
+    fn decode_tiff_bytes(bytes: &[u8]) -> Image {
+        let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Tiff)
+            .unwrap()
+            .to_rgba8();
+        Image {
+            width: rgba.width(),
+            height: rgba.height(),
+            pixels: rgba.into_raw(),
+        }
+    }
+
+    #[test]
+    fn tiff_round_trip_is_lossless_for_every_compression() {
+        let opaque = tiff_test_image(|_, _| 255);
+        let translucent = tiff_test_image(|x, y| ((x + y) * 9) as u8);
+        for img in [&opaque, &translucent] {
+            for c in [TiffCompression::None, TiffCompression::Lzw, TiffCompression::Deflate] {
+                let decoded = decode_tiff_bytes(&encode_tiff(img, c).unwrap());
+                assert_eq!((decoded.width, decoded.height), (30, 20), "{c:?}");
+                assert!(decoded.pixels == img.pixels, "{c:?} changed pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn tiff_opaque_image_is_written_without_alpha() {
+        let bytes = encode_tiff(&tiff_test_image(|_, _| 255), TiffCompression::Lzw).unwrap();
+        let mut d = tiff::decoder::Decoder::new(io::Cursor::new(&bytes)).unwrap();
+        assert_eq!(d.colortype().unwrap(), tiff::ColorType::RGB(8));
+        let bytes = encode_tiff(&tiff_test_image(|_, _| 128), TiffCompression::Lzw).unwrap();
+        let mut d = tiff::decoder::Decoder::new(io::Cursor::new(&bytes)).unwrap();
+        assert_eq!(d.colortype().unwrap(), tiff::ColorType::RGBA(8));
+    }
+
+    #[test]
+    fn tiff_page_count_sees_every_page() {
+        use tiff::encoder::{colortype, TiffEncoder};
+        let mut out = io::Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut out).unwrap();
+        for _ in 0..3 {
+            enc.write_image::<colortype::Gray8>(4, 4, &[0u8; 16]).unwrap();
+        }
+        assert_eq!(tiff_page_count(out.get_ref()), 3);
+        let single = encode_tiff(&tiff_test_image(|_, _| 255), TiffCompression::None).unwrap();
+        assert_eq!(tiff_page_count(&single), 1);
     }
 
     #[test]

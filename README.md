@@ -14,8 +14,8 @@ pngchroma photo.png --background 0,255,0 --blend 200 \
 ## Design
 
 - **PNG only** for the processing tools: no other image format in, no
-  other format out. The four converters (`jpg2png`, `png2jpg`, `ico2png`,
-  `png2ico`) are the exception, in the spirit of netpbm's `jpegtopnm` and
+  other format out. The six converters (`jpg2png`, `png2jpg`, `ico2png`,
+  `png2ico`, `tif2png`, `png2tif`) are the exception, in the spirit of netpbm's `jpegtopnm` and
   `pnmtojpeg`. `--compression fast|default|best` controls PNG compression
   level explicitly — there's no auto-detection of "am I in a pipe or writing
   a file", since that would make a tool's output depend on how it's invoked.
@@ -66,6 +66,8 @@ pngchroma photo.png --background 0,255,0 --blend 200 \
 | `png2jpg` | pnmtojpeg | Flatten alpha onto `--background` (default white) and encode as baseline JPEG at `--quality` |
 | `ico2png` | — | Extract one size from an ICO as PNG (default largest; `--size` picks the closest) |
 | `png2ico` | — | Pack an image into an ICO, one entry per size (default `16,32,48,256`) |
+| `tif2png` | tifftopnm | Convert a TIFF's first page to PNG (16-bit, 1-bit, grayscale and CMYK become 8-bit RGBA) |
+| `png2tif` | pamtotiff | Encode as a lossless single-page TIFF (RGB, or RGBA if there is transparency); `--compression lzw` (default), `deflate` or `none` |
 | `clip2png` | — | Copy the image on the clipboard to stdout or a file as an 8-bit RGBA PNG (no input image) |
 | `dxf2png` | — | Render a DXF drawing's model space (lines, arcs, circles, ellipses, polylines, splines, blocks; no text) to PNG, longer side 1024 px by default |
 | `pngmake` | pnmmake | Create a new solid-color PNG of a given size (no input image) |
@@ -129,7 +131,7 @@ cp -r skills/netpng ~/.claude/skills/
 
 ## Layout
 
-- `crates/netpng-core` — shared library: PNG decode/encode, JPEG/ICO bridge
+- `crates/netpng-core` — shared library: PNG decode/encode, JPEG/ICO/TIFF bridge
   codecs, the `Image` type, and every tool's actual image-processing logic
   (`crop`, `rotate`, `chroma_key`, `quantize`, ...)
 - `crates/<tool>` — one thin CLI binary crate per tool, each just parsing

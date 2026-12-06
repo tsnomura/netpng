@@ -1097,6 +1097,7 @@ dependencies = [
  "clap",
  "image",
  "png",
+ "tiff",
 ]
 
 [[package]]
@@ -1606,6 +1607,15 @@ dependencies = [
 
 [[package]]
 name = "png2jpg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
+]
+
+[[package]]
+name = "png2tif"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2199,6 +2209,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "tif2png"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
 ]
 
 [[package]]
