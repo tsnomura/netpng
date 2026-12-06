@@ -199,6 +199,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bmp2png"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -363,6 +372,12 @@ checksum = "bde03770d3df201d4fb868f2c9c59e66a3e4e2bd06692a0fe701e7103c7e84d4"
 dependencies = [
  "error-code",
 ]
+
+[[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "colorchoice"
@@ -756,6 +771,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
+name = "gif2png"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -825,12 +859,25 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits 0.2.19",
  "png",
  "tiff",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -1097,6 +1144,7 @@ dependencies = [
  "clap",
  "image",
  "png",
+ "tiff",
 ]
 
 [[package]]
@@ -1596,6 +1644,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "png2bmp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
+]
+
+[[package]]
+name = "png2gif"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
+]
+
+[[package]]
 name = "png2ico"
 version = "0.1.0"
 dependencies = [
@@ -1606,6 +1672,33 @@ dependencies = [
 
 [[package]]
 name = "png2jpg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
+]
+
+[[package]]
+name = "png2pnm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
+]
+
+[[package]]
+name = "png2tif"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
+]
+
+[[package]]
+name = "png2webp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1802,6 +1895,15 @@ dependencies = [
  "netpng-core",
  "softbuffer",
  "winit",
+]
+
+[[package]]
+name = "pnm2png"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
 ]
 
 [[package]]
@@ -2202,6 +2304,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tif2png"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
+]
+
+[[package]]
 name = "tiff"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2578,6 +2689,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webp2png"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "netpng-core",
 ]
 
 [[package]]

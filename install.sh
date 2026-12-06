@@ -20,7 +20,8 @@ SHIM_DIR="${1:-$HOME/bin}"
 TOOLS=(
   pngcrop pngcat pngtrim pngcompose pnginfo pnginvert pngflip pngrotate
   pngscale pngnorm pngdist pngreduce pngchroma pngblur pngdecontaminate pngview
-  jpg2png png2jpg ico2png png2ico clip2png dxf2png
+  jpg2png png2jpg ico2png png2ico tif2png png2tif webp2png png2webp
+  gif2png png2gif bmp2png png2bmp pnm2png png2pnm clip2png dxf2png
   pngmake pngpad pngalpha pngflatten pnggamma
 )
 

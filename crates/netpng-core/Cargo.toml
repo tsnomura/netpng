@@ -5,7 +5,8 @@ edition.workspace = true
 
 [dependencies]
 png = "0.18"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "tiff", "webp", "gif", "bmp", "pnm"] }
+tiff = { version = "0.11", default-features = false, features = ["lzw", "deflate"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 arboard = "3.6"
