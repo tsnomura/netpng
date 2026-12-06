@@ -14,8 +14,9 @@ pngchroma photo.png --background 0,255,0 --blend 200 \
 ## Design
 
 - **PNG only** for the processing tools: no other image format in, no
-  other format out. The six converters (`jpg2png`, `png2jpg`, `ico2png`,
-  `png2ico`, `tif2png`, `png2tif`) are the exception, in the spirit of netpbm's `jpegtopnm` and
+  other format out. The converters (`jpg2png`/`png2jpg`, `ico2png`/`png2ico`,
+  `tif2png`/`png2tif`, `webp2png`/`png2webp`, `gif2png`/`png2gif`,
+  `bmp2png`/`png2bmp`, `pnm2png`/`png2pnm`) are the exception, in the spirit of netpbm's `jpegtopnm` and
   `pnmtojpeg`. `--compression fast|default|best` controls PNG compression
   level explicitly — there's no auto-detection of "am I in a pipe or writing
   a file", since that would make a tool's output depend on how it's invoked.
@@ -68,6 +69,14 @@ pngchroma photo.png --background 0,255,0 --blend 200 \
 | `png2ico` | — | Pack an image into an ICO, one entry per size (default `16,32,48,256`) |
 | `tif2png` | tifftopnm | Convert a TIFF's first page to PNG (16-bit, 1-bit, grayscale and CMYK become 8-bit RGBA) |
 | `png2tif` | pamtotiff | Encode as a lossless single-page TIFF (RGB, or RGBA if there is transparency); `--compression lzw` (default), `deflate` or `none` |
+| `webp2png` | — | Convert a WebP (lossy or lossless) to PNG; first frame only if animated |
+| `png2webp` | — | Encode as lossless WebP, alpha included (no lossy WebP encoder is available) |
+| `gif2png` | giftopnm | Convert a GIF to PNG; first frame only if animated |
+| `png2gif` | ppmtogif | Encode as a single-frame GIF: alpha below 128 becomes transparent, colors are reduced to a 256-color palette by median cut, like `pngreduce` (kept exactly if there are 256 or fewer) |
+| `bmp2png` | bmptopnm | Convert a BMP to PNG |
+| `png2bmp` | ppmtobmp | Encode as 24-bit BMP, or 32-bit with alpha if there is transparency |
+| `pnm2png` | pnmtopng | Convert any netpbm image (PBM/PGM/PPM/PAM, binary or ASCII) to PNG |
+| `png2pnm` | pngtopam | Encode for netpbm: binary PPM if opaque, PAM `RGB_ALPHA` otherwise (`--format ppm\|pam` to force) |
 | `clip2png` | — | Copy the image on the clipboard to stdout or a file as an 8-bit RGBA PNG (no input image) |
 | `dxf2png` | — | Render a DXF drawing's model space (lines, arcs, circles, ellipses, polylines, splines, blocks; no text) to PNG, longer side 1024 px by default |
 | `pngmake` | pnmmake | Create a new solid-color PNG of a given size (no input image) |
@@ -131,7 +140,7 @@ cp -r skills/netpng ~/.claude/skills/
 
 ## Layout
 
-- `crates/netpng-core` — shared library: PNG decode/encode, JPEG/ICO/TIFF bridge
+- `crates/netpng-core` — shared library: PNG decode/encode, the bridge
   codecs, the `Image` type, and every tool's actual image-processing logic
   (`crop`, `rotate`, `chroma_key`, `quantize`, ...)
 - `crates/<tool>` — one thin CLI binary crate per tool, each just parsing

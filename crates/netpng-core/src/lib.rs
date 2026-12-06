@@ -1161,34 +1161,76 @@ pub fn write_jpeg(
 }
 
 // ---------------------------------------------------------------------------
-// TIFF bridge codec, shared by tif2png and png2tif
+// Shared helpers for the bridge codecs decoded by the `image` crate
 // ---------------------------------------------------------------------------
 
-/// A decoded TIFF's first image, plus how many images (pages) the file
-/// holds in all.
-pub struct TiffRead {
+/// The first image of a file that can hold several (TIFF pages, GIF/WebP
+/// animation frames), plus how many it holds in all.
+pub struct FirstImage {
     pub image: Image,
-    pub pages: usize,
+    pub count: usize,
 }
 
-/// Decodes the first image (page) of a TIFF from `path` (a file, or `"-"`
-/// for stdin) into RGBA8. 16-bit, 1-bit, CMYK and grayscale sources are
-/// converted by the `image` crate, like every other input.
-pub fn read_tiff(path: &str) -> anyhow::Result<TiffRead> {
+/// Reads all of `path` (a file, or `"-"` for stdin); `what` names the
+/// format in the error.
+fn read_input_bytes(path: &str, what: &str) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     open_input(path)?
         .read_to_end(&mut bytes)
-        .context("reading TIFF input")?;
-    let rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tiff)
-        .map_err(|e| anyhow::anyhow!("input is not a readable TIFF: {e}"))?
+        .with_context(|| format!("reading {what} input"))?;
+    Ok(bytes)
+}
+
+/// Decodes `bytes` as `format` into RGBA8 (the first image, for formats
+/// that hold several). 16-bit, 1-bit, grayscale and palette sources are
+/// converted by the `image` crate, like every other input.
+fn decode_with_image(bytes: &[u8], format: image::ImageFormat, what: &str) -> anyhow::Result<Image> {
+    let rgba = image::load_from_memory_with_format(bytes, format)
+        .map_err(|e| anyhow::anyhow!("input is not a readable {what}: {e}"))?
         .to_rgba8();
-    Ok(TiffRead {
-        image: Image {
-            width: rgba.width(),
-            height: rgba.height(),
-            pixels: rgba.into_raw(),
-        },
-        pages: tiff_page_count(&bytes),
+    Ok(Image {
+        width: rgba.width(),
+        height: rgba.height(),
+        pixels: rgba.into_raw(),
+    })
+}
+
+fn write_output_bytes(path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut w = open_output(path)?;
+    w.write_all(bytes)?;
+    w.flush()?;
+    Ok(())
+}
+
+fn is_opaque(img: &Image) -> bool {
+    img.pixels.chunks_exact(4).all(|px| px[3] == 255)
+}
+
+fn rgba_to_rgb(img: &Image) -> Vec<u8> {
+    img.pixels
+        .chunks_exact(4)
+        .flat_map(|px| [px[0], px[1], px[2]])
+        .collect()
+}
+
+/// Counts an animation's frames; 1 if they can't be walked (the first
+/// frame already decoded, so there is at least that one).
+fn frame_count<'a>(decoder: impl image::AnimationDecoder<'a>) -> usize {
+    decoder.into_frames().take_while(Result::is_ok).count().max(1)
+}
+
+// ---------------------------------------------------------------------------
+// TIFF bridge codec, shared by tif2png and png2tif
+// ---------------------------------------------------------------------------
+
+/// Decodes the first image (page) of a TIFF from `path` (a file, or `"-"`
+/// for stdin) into RGBA8; `count` is the number of pages. CMYK sources are
+/// converted to RGB.
+pub fn read_tiff(path: &str) -> anyhow::Result<FirstImage> {
+    let bytes = read_input_bytes(path, "TIFF")?;
+    Ok(FirstImage {
+        image: decode_with_image(&bytes, image::ImageFormat::Tiff, "TIFF")?,
+        count: tiff_page_count(&bytes),
     })
 }
 
@@ -1233,13 +1275,8 @@ fn encode_tiff(img: &Image, compression: TiffCompression) -> anyhow::Result<Vec<
         .context("starting TIFF")?
         .with_compression(compression)
         .with_predictor(predictor);
-    let opaque = img.pixels.chunks_exact(4).all(|px| px[3] == 255);
-    if opaque {
-        let rgb: Vec<u8> = img
-            .pixels
-            .chunks_exact(4)
-            .flat_map(|px| [px[0], px[1], px[2]])
-            .collect();
+    if is_opaque(img) {
+        let rgb = rgba_to_rgb(img);
         encoder
             .write_image::<colortype::RGB8>(img.width, img.height, &rgb)
             .context("encoding TIFF")?;
@@ -1261,10 +1298,190 @@ fn encode_tiff(img: &Image, compression: TiffCompression) -> anyhow::Result<Vec<
 /// Writes `img` to `path` (a file, or `"-"` for stdout) as a single-page
 /// TIFF with the given `compression`.
 pub fn write_tiff(path: &str, img: &Image, compression: TiffCompression) -> anyhow::Result<()> {
-    let bytes = encode_tiff(img, compression)?;
-    let mut w = open_output(path)?;
-    w.write_all(&bytes)?;
-    Ok(())
+    write_output_bytes(path, &encode_tiff(img, compression)?)
+}
+
+// ---------------------------------------------------------------------------
+// WebP bridge codec, shared by webp2png and png2webp
+// ---------------------------------------------------------------------------
+
+/// Decodes a WebP (lossy or lossless) from `path` into RGBA8. For an
+/// animated WebP this is the first frame, and `count` is the frame count.
+pub fn read_webp(path: &str) -> anyhow::Result<FirstImage> {
+    let bytes = read_input_bytes(path, "WebP")?;
+    let image = decode_with_image(&bytes, image::ImageFormat::WebP, "WebP")?;
+    let count = match image::codecs::webp::WebPDecoder::new(io::Cursor::new(&bytes)) {
+        Ok(d) if d.has_animation() => frame_count(d),
+        _ => 1,
+    };
+    Ok(FirstImage { image, count })
+}
+
+/// Encodes `img` as a lossless WebP (the `image` crate has no lossy WebP
+/// encoder), alpha included.
+fn encode_webp(img: &Image) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+        .encode(&img.pixels, img.width, img.height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| anyhow::anyhow!("failed to encode WebP: {e}"))?;
+    Ok(out)
+}
+
+pub fn write_webp(path: &str, img: &Image) -> anyhow::Result<()> {
+    write_output_bytes(path, &encode_webp(img)?)
+}
+
+// ---------------------------------------------------------------------------
+// GIF bridge codec, shared by gif2png and png2gif
+// ---------------------------------------------------------------------------
+
+/// Decodes a GIF from `path` into RGBA8. For an animated GIF this is the
+/// first frame, and `count` is the frame count.
+pub fn read_gif(path: &str) -> anyhow::Result<FirstImage> {
+    let bytes = read_input_bytes(path, "GIF")?;
+    let image = decode_with_image(&bytes, image::ImageFormat::Gif, "GIF")?;
+    let count = match image::codecs::gif::GifDecoder::new(io::Cursor::new(&bytes)) {
+        Ok(d) => frame_count(d),
+        Err(_) => 1,
+    };
+    Ok(FirstImage { image, count })
+}
+
+/// Alpha at or above this stays (fully opaque) in a GIF; below it the pixel
+/// becomes the transparent color. GIF has no partial transparency.
+pub const GIF_ALPHA_THRESHOLD: u8 = 128;
+
+/// Encodes `img` as a single-frame GIF. Alpha is cut at
+/// [`GIF_ALPHA_THRESHOLD`] (GIF transparency is on/off), then the opaque
+/// colors are reduced with [`quantize`] (median cut, like pngreduce) to fit
+/// the 256-entry palette, one entry going to transparency if any pixel is
+/// transparent. An image that already fits keeps its colors exactly.
+fn encode_gif(img: &Image) -> anyhow::Result<Vec<u8>> {
+    let mut pixels = img.pixels.clone();
+    let mut opaque = Vec::new();
+    for px in pixels.chunks_exact_mut(4) {
+        if px[3] < GIF_ALPHA_THRESHOLD {
+            px.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            px[3] = 255;
+            opaque.extend_from_slice(px);
+        }
+    }
+    let has_transparency = opaque.len() < pixels.len();
+    if !opaque.is_empty() {
+        // Quantize the opaque pixels alone (as one row) so transparent
+        // ones don't take a share of the palette's colors.
+        let row = Image {
+            width: (opaque.len() / 4) as u32,
+            height: 1,
+            pixels: opaque,
+        };
+        let reduced = quantize(&row, if has_transparency { 255 } else { 256 })?;
+        let mut colors = reduced.pixels.chunks_exact(4);
+        for px in pixels.chunks_exact_mut(4).filter(|px| px[3] == 255) {
+            px.copy_from_slice(colors.next().expect("one reduced color per opaque pixel"));
+        }
+    }
+    let mut out = Vec::new();
+    {
+        // With at most 256 colors the gif crate builds an exact palette;
+        // its own NeuQuant fallback is never reached (speed is unused).
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+        encoder
+            .encode(&pixels, img.width, img.height, image::ExtendedColorType::Rgba8)
+            .map_err(|e| anyhow::anyhow!("failed to encode GIF: {e}"))?;
+    }
+    Ok(out)
+}
+
+pub fn write_gif(path: &str, img: &Image) -> anyhow::Result<()> {
+    write_output_bytes(path, &encode_gif(img)?)
+}
+
+// ---------------------------------------------------------------------------
+// BMP bridge codec, shared by bmp2png and png2bmp
+// ---------------------------------------------------------------------------
+
+pub fn read_bmp(path: &str) -> anyhow::Result<Image> {
+    let bytes = read_input_bytes(path, "BMP")?;
+    decode_with_image(&bytes, image::ImageFormat::Bmp, "BMP")
+}
+
+/// Encodes `img` as a 24-bit BMP when it is fully opaque (the form every
+/// reader understands), otherwise as a 32-bit BMP with alpha (V4 header).
+fn encode_bmp(img: &Image) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::bmp::BmpEncoder::new(&mut out);
+    let result = if is_opaque(img) {
+        encoder.encode(&rgba_to_rgb(img), img.width, img.height, image::ExtendedColorType::Rgb8)
+    } else {
+        encoder.encode(&img.pixels, img.width, img.height, image::ExtendedColorType::Rgba8)
+    };
+    result.map_err(|e| anyhow::anyhow!("failed to encode BMP: {e}"))?;
+    Ok(out)
+}
+
+pub fn write_bmp(path: &str, img: &Image) -> anyhow::Result<()> {
+    write_output_bytes(path, &encode_bmp(img)?)
+}
+
+// ---------------------------------------------------------------------------
+// PNM bridge codec (netpbm's own formats), shared by pnm2png and png2pnm
+// ---------------------------------------------------------------------------
+
+/// Decodes any netpbm format (PBM, PGM, PPM, PAM; binary or ASCII) from
+/// `path` into RGBA8.
+pub fn read_pnm(path: &str) -> anyhow::Result<Image> {
+    let bytes = read_input_bytes(path, "PNM")?;
+    decode_with_image(&bytes, image::ImageFormat::Pnm, "PNM (PBM/PGM/PPM/PAM)")
+}
+
+/// Which netpbm format [`write_pnm`] writes.
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum PnmFormat {
+    /// PPM if the image is fully opaque, PAM with alpha otherwise.
+    Auto,
+    /// Binary PPM (P6); alpha is flattened onto the background color.
+    Ppm,
+    /// PAM (P7) with TUPLTYPE RGB_ALPHA, always keeping alpha.
+    Pam,
+}
+
+/// Encodes `img` as binary PPM or as PAM per `format`; a PPM of an image
+/// with transparency is flattened onto `background` first.
+fn encode_pnm(img: &Image, format: PnmFormat, background: [u8; 3]) -> anyhow::Result<Vec<u8>> {
+    use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
+    let pam = match format {
+        PnmFormat::Auto => !is_opaque(img),
+        PnmFormat::Ppm => false,
+        PnmFormat::Pam => true,
+    };
+    let mut out = Vec::new();
+    let result = if pam {
+        PnmEncoder::new(&mut out)
+            .with_subtype(PnmSubtype::ArbitraryMap)
+            .encode(&img.pixels[..], img.width, img.height, image::ExtendedColorType::Rgba8)
+    } else {
+        PnmEncoder::new(&mut out)
+            .with_subtype(PnmSubtype::Pixmap(SampleEncoding::Binary))
+            .encode(
+                &flatten_alpha(img, background)[..],
+                img.width,
+                img.height,
+                image::ExtendedColorType::Rgb8,
+            )
+    };
+    result.map_err(|e| anyhow::anyhow!("failed to encode PNM: {e}"))?;
+    Ok(out)
+}
+
+pub fn write_pnm(
+    path: &str,
+    img: &Image,
+    format: PnmFormat,
+    background: [u8; 3],
+) -> anyhow::Result<()> {
+    write_output_bytes(path, &encode_pnm(img, format, background)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1927,6 +2144,98 @@ mod tests {
         assert_eq!(tiff_page_count(out.get_ref()), 3);
         let single = encode_tiff(&tiff_test_image(|_, _| 255), TiffCompression::None).unwrap();
         assert_eq!(tiff_page_count(&single), 1);
+    }
+
+    fn decode_as(bytes: &[u8], format: image::ImageFormat) -> Image {
+        decode_with_image(bytes, format, "test").unwrap()
+    }
+
+    #[test]
+    fn webp_bmp_and_pam_round_trips_are_lossless() {
+        let opaque = tiff_test_image(|_, _| 255);
+        let translucent = tiff_test_image(|x, y| ((x + y) * 9) as u8);
+        for img in [&opaque, &translucent] {
+            let webp = decode_as(&encode_webp(img).unwrap(), image::ImageFormat::WebP);
+            assert!(webp.pixels == img.pixels, "WebP changed pixels");
+            let bmp = decode_as(&encode_bmp(img).unwrap(), image::ImageFormat::Bmp);
+            assert!(bmp.pixels == img.pixels, "BMP changed pixels");
+            let pnm = decode_as(
+                &encode_pnm(img, PnmFormat::Auto, [255; 3]).unwrap(),
+                image::ImageFormat::Pnm,
+            );
+            assert!(pnm.pixels == img.pixels, "PNM (auto) changed pixels");
+        }
+    }
+
+    #[test]
+    fn pnm_auto_picks_ppm_for_opaque_and_pam_for_alpha() {
+        let opaque = encode_pnm(&tiff_test_image(|_, _| 255), PnmFormat::Auto, [255; 3]).unwrap();
+        assert!(opaque.starts_with(b"P6"));
+        let alpha = encode_pnm(&tiff_test_image(|_, _| 100), PnmFormat::Auto, [255; 3]).unwrap();
+        assert!(alpha.starts_with(b"P7"));
+        // Forcing PPM flattens: alpha 0 over a blue background is pure blue.
+        let clear = Image {
+            width: 1,
+            height: 1,
+            pixels: vec![255, 0, 0, 0],
+        };
+        let ppm = encode_pnm(&clear, PnmFormat::Ppm, [0, 0, 255]).unwrap();
+        assert_eq!(decode_as(&ppm, image::ImageFormat::Pnm).pixels, vec![0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn gif_keeps_few_colors_exactly_and_thresholds_alpha() {
+        // 4 colors, alpha 0/60 (-> transparent) and 200/255 (-> opaque).
+        let colors = [[255, 0, 0, 255], [0, 255, 0, 200], [0, 0, 255, 60], [9, 9, 9, 0]];
+        let mut pixels = Vec::new();
+        for i in 0..16 * 8 {
+            pixels.extend_from_slice(&colors[i % 4]);
+        }
+        let img = Image {
+            width: 16,
+            height: 8,
+            pixels,
+        };
+        let back = decode_as(&encode_gif(&img).unwrap(), image::ImageFormat::Gif);
+        for (got, want) in back.pixels.chunks_exact(4).zip(img.pixels.chunks_exact(4)) {
+            if want[3] >= GIF_ALPHA_THRESHOLD {
+                assert_eq!(got, &[want[0], want[1], want[2], 255]);
+            } else {
+                assert_eq!(got[3], 0, "should be transparent: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gif_of_many_colors_matches_median_cut_quantization() {
+        // 600 colors: png2gif must equal pngreduce --colors 256 exactly,
+        // and a transparent pixel must not push the palette past 256.
+        let mut img = tiff_test_image(|_, _| 255);
+        let reduced = quantize(&img, 256).unwrap();
+        let back = decode_as(&encode_gif(&img).unwrap(), image::ImageFormat::Gif);
+        assert!(back.pixels == reduced.pixels, "GIF differs from median cut");
+
+        img.pixels[3] = 0;
+        let back = decode_as(&encode_gif(&img).unwrap(), image::ImageFormat::Gif);
+        assert_eq!(back.pixels[3], 0);
+        let distinct: std::collections::HashSet<&[u8]> = back.pixels.chunks_exact(4).collect();
+        assert!(distinct.len() <= 256, "{} colors", distinct.len());
+    }
+
+    #[test]
+    fn gif_frame_count_sees_every_frame() {
+        use image::codecs::gif::{GifDecoder, GifEncoder};
+        let mut out = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut out);
+            for v in [0u8, 128, 255] {
+                let buf = image::RgbaImage::from_pixel(4, 4, image::Rgba([v, v, v, 255]));
+                enc.encode_frame(image::Frame::new(buf)).unwrap();
+            }
+        }
+        assert_eq!(frame_count(GifDecoder::new(io::Cursor::new(&out)).unwrap()), 3);
+        let single = encode_gif(&tiff_test_image(|_, _| 255)).unwrap();
+        assert_eq!(frame_count(GifDecoder::new(io::Cursor::new(&single)).unwrap()), 1);
     }
 
     #[test]

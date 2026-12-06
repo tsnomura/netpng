@@ -31,6 +31,14 @@ members = [
     "crates/dxf2png",
     "crates/tif2png",
     "crates/png2tif",
+    "crates/webp2png",
+    "crates/png2webp",
+    "crates/gif2png",
+    "crates/png2gif",
+    "crates/bmp2png",
+    "crates/png2bmp",
+    "crates/pnm2png",
+    "crates/png2pnm",
 ]
 
 [workspace.package]

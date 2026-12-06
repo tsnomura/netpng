@@ -34,10 +34,10 @@ where
         .or(args.input.as_deref())
         .unwrap_or("-");
     let tiff = read_tiff(input)?;
-    if tiff.pages > 1 && !args.common.quiet {
+    if tiff.count > 1 && !args.common.quiet {
         eprintln!(
             "tif2png: input has {} pages; converting only the first",
-            tiff.pages
+            tiff.count
         );
     }
     write_image(&args.output, &tiff.image, args.compression)
