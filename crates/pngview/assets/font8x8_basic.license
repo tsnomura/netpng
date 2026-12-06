@@ -1,7 +1,8 @@
 font8x8_basic.bin
 =================
 8x8 monochrome bitmap font: 128 glyphs (U+0000..U+007F), 8 bytes per
-glyph, one byte per row, MSB = leftmost pixel. Embedded at compile time
+glyph, one byte per row, LSB = leftmost pixel (bit 0 of each row byte is
+the leftmost pixel of the glyph). Embedded at compile time
 with include_bytes! so the installed binary stays self-contained (no
 runtime file lookup).
 
