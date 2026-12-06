@@ -63,7 +63,7 @@ const OUTSIDE_CANVAS: u32 = 0x00303030;
 
 /// 8x8 bitmap font (U+0000..U+007F), embedded from a public-domain asset
 /// (see assets/font8x8_basic.license) so the installed binary stays
-/// self-contained. One glyph is 8 bytes, one per row, MSB = leftmost
+/// self-contained. One glyph is 8 bytes, one per row, LSB = leftmost
 /// pixel.
 const FONT_8X8: &[u8] = include_bytes!("../assets/font8x8_basic.bin");
 
@@ -702,7 +702,9 @@ fn draw_help(view: &mut [u32], win_w: usize, win_h: usize) {
                     continue;
                 }
                 for c in 0..8u32 {
-                    if bits & (0x80 >> c) == 0 {
+                    // font8x8_basic packs rows LSB-first: bit 0 is the
+                    // leftmost pixel of the 8-wide glyph.
+                    if bits & (1u8 << (c as u8)) == 0 {
                         continue;
                     }
                     let gx = tx + c as usize * SCALE;
@@ -715,6 +717,43 @@ fn draw_help(view: &mut [u32], win_w: usize, win_h: usize) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for the mirrored-glyph bug: font8x8_basic rows are
+    /// LSB-first, i.e. bit `c` of a row byte is column `c` of the glyph
+    /// (not bit 7-`c`). Renders the overlay and checks the 'w' glyph
+    /// (U+0077, first character of the first help line) column by column
+    /// against an independent LSB-first decode. Under the old MSB-first
+    /// read, rows like 0x63 lit the wrong columns and this test fails.
+    #[test]
+    fn help_overlay_glyphs_are_not_mirrored() {
+        const WIN_W: usize = 400;
+        const WIN_H: usize = 300;
+        let mut view = vec![0u32; WIN_W * WIN_H];
+        draw_help(&mut view, WIN_W, WIN_H);
+
+        // Same text color draw_help paints with.
+        const TEXT: u32 = 0x00f2f2f2;
+        // 'w' = U+0077, first glyph of the first line: tx = ty =
+        // MARGIN(16) + PAD(14) = 30, drawn at SCALE = 2.
+        let (tx, ty, scale) = (30usize, 30usize, 2usize);
+        for (r, &bits) in FONT_8X8[0x77 * 8..0x77 * 8 + 8].iter().enumerate() {
+            for c in 0..8u32 {
+                // Independent decode: bit c of the row byte = column c.
+                let expected_on = bits >> c & 1 == 1;
+                let px = &view[(ty + r * scale) * WIN_W + tx + c as usize * scale];
+                assert_eq!(
+                    *px == TEXT,
+                    expected_on,
+                    "'w' row {r} column {c} (row byte {bits:#04x})"
+                );
             }
         }
     }
