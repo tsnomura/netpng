@@ -1,0 +1,11 @@
+font8x8_basic.bin
+=================
+8x8 monochrome bitmap font: 128 glyphs (U+0000..U+007F), 8 bytes per
+glyph, one byte per row, MSB = leftmost pixel. Embedded at compile time
+with include_bytes! so the installed binary stays self-contained (no
+runtime file lookup).
+
+Source:   https://github.com/dhepper/font8x8 (font8x8_basic.h)
+License:  Public Domain
+Author:   Daniel Hepper, based on Marcel Sondaar's font8_8.asm
+          (IBM public-domain VGA fonts).
