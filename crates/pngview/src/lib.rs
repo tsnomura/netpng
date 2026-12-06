@@ -15,10 +15,10 @@ use winit::window::{Window, WindowAttributes, WindowId};
 ///
 /// Controls: mouse wheel zooms (centered on the cursor); left-click-drag
 /// pans; Space cycles zoom between --zoom, actual size (100%), and fit-to-
-/// window; Enter re-centers the image; "0" resets zoom/pan; "s" saves the
-/// image to a timestamped PNG in the current directory; "c" copies it to
-/// the clipboard; the window is resizable; Esc or "q" or closing the
-/// window exits.
+/// window; Enter re-centers the image; "0" or "=" resets zoom/pan; "s"
+/// saves the image to a timestamped PNG in the current directory; "c"
+/// copies it to the clipboard; "?" toggles an on-screen help overlay;
+/// the window is resizable; Esc or "q" or closing the window exits.
 ///
 /// "c" (or --copy-to-clipboard) puts the image on the clipboard without
 /// blocking. On Linux the clipboard is served by the process that set it,
@@ -61,6 +61,12 @@ const MIN_INITIAL_WINDOW: f64 = 400.0;
 /// distinct from the checkerboard used for transparent pixels *within* it.
 const OUTSIDE_CANVAS: u32 = 0x00303030;
 
+/// 8x8 bitmap font (U+0000..U+007F), embedded from a public-domain asset
+/// (see assets/font8x8_basic.license) so the installed binary stays
+/// self-contained. One glyph is 8 bytes, one per row, MSB = leftmost
+/// pixel.
+const FONT_8X8: &[u8] = include_bytes!("../assets/font8x8_basic.bin");
+
 /// One-shot actions triggered by a key press.
 #[derive(Debug)]
 enum Action {
@@ -70,6 +76,7 @@ enum Action {
     CycleZoom,
     Center,
     Reset,
+    ToggleHelp,
 }
 
 /// Test hook: log every key event and focus change to stderr.
@@ -91,7 +98,8 @@ fn key_action(key: &Key) -> Option<Action> {
             "q" | "Q" => Some(Action::Quit),
             "s" | "S" => Some(Action::Save),
             "c" | "C" => Some(Action::Copy),
-            "0" => Some(Action::Reset),
+            "0" | "=" => Some(Action::Reset),
+            "?" => Some(Action::ToggleHelp),
             _ => None,
         },
         _ => None,
@@ -118,6 +126,8 @@ struct App {
     last_cursor: Option<PhysicalPosition<f64>>,
     left_down: bool,
     zoom_cycle: u8,
+    /// "?" toggles this: an on-screen help overlay is drawn.
+    help: bool,
     deadline: Option<Instant>,
     /// --quiet: suppress informational messages (errors still print).
     quiet: bool,
@@ -295,6 +305,10 @@ impl ApplicationHandler for App {
                         self.zoom_cycle = 0;
                         self.request_draw();
                     }
+                    Action::ToggleHelp => {
+                        self.help = !self.help;
+                        self.request_draw();
+                    }
                 }
             }
 
@@ -404,7 +418,7 @@ impl App {
         }
         // Build the frame (32-bit 0x00RRGGBB, the softbuffer/X11 pixel
         // format) before borrowing the surface mutably.
-        let view = render_view(
+        let mut view = render_view(
             &self.checkerboarded,
             self.image.width,
             self.image.height,
@@ -414,6 +428,11 @@ impl App {
             self.pan_x,
             self.pan_y,
         );
+        // The help overlay is screen space, so it is applied after
+        // render_view and ignores zoom/pan.
+        if self.help {
+            draw_help(&mut view, w as usize, h as usize);
+        }
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
@@ -458,7 +477,7 @@ where
     if !args.common.quiet {
         eprintln!(
             "pngview: wheel = zoom, left-drag = pan, space = cycle zoom, enter = center, \
-             0 = reset, s = save, c = copy to clipboard, Esc/q = quit"
+             0/= = reset, s = save, c = copy to clipboard, ? = help, Esc/q = quit"
         );
     }
 
@@ -496,6 +515,7 @@ where
         last_cursor: None,
         left_down: false,
         zoom_cycle: 0,
+        help: false,
         deadline,
         quiet: args.common.quiet,
     };
@@ -601,4 +621,101 @@ fn composite_checkerboard(img: &Image) -> Vec<u32> {
         }
     }
     buffer
+}
+
+/// Lines shown by the on-screen help overlay (kept in sync with the
+/// startup banner).
+const HELP_LINES: &[&str] = &[
+    "wheel    zoom (at cursor)",
+    "drag     pan",
+    "space    cycle zoom",
+    "enter    center image",
+    "0 or =   reset zoom/pan",
+    "s        save pngview-save-*.png",
+    "c        copy to clipboard",
+    "?        toggle this help",
+    "esc/q    quit",
+];
+
+/// Draw the help overlay in screen space (zoom and pan are ignored): a
+/// translucent dark panel in the top-left corner with the key bindings in
+/// the embedded 8x8 font at 2x scale. `view` is the frame just produced
+/// by render_view (0x00RRGGBB, `win_w` x `win_h`).
+fn draw_help(view: &mut [u32], win_w: usize, win_h: usize) {
+    const SCALE: usize = 2;
+    const LINE_H: usize = 18; // 2*8 glyph + 2px leading
+    const PAD: usize = 14;
+    const MARGIN: usize = 16;
+    const COL_W: usize = 8 * SCALE;
+
+    let text_w = HELP_LINES.iter().map(|l| l.len()).max().unwrap_or(0) * COL_W;
+    let text_h = HELP_LINES.len() * LINE_H - (LINE_H - 8 * SCALE);
+    let panel_w = (text_w + 2 * PAD).min(win_w.saturating_sub(MARGIN));
+    let panel_h = (text_h + 2 * PAD).min(win_h.saturating_sub(MARGIN));
+    if panel_w == 0 || panel_h == 0 {
+        return;
+    }
+    let x0 = MARGIN;
+    let y0 = MARGIN;
+
+    // Translucent dark background: source-over blend with a = 217/255.
+    const A: u32 = 217;
+    const INV: u32 = 255 - A;
+    const BR: u32 = 0x1e;
+    const BG: u32 = 0x1e;
+    const BB: u32 = 0x22;
+    for y in y0..y0 + panel_h {
+        for px in &mut view[y * win_w + x0..y * win_w + x0 + panel_w] {
+            let (r, g, b) = ((*px >> 16) & 0xff, (*px >> 8) & 0xff, *px & 0xff);
+            *px = (((BR * A + r * INV) / 255) << 16)
+                | (((BG * A + g * INV) / 255) << 8)
+                | ((BB * A + b * INV) / 255);
+        }
+    }
+
+    // 1px border.
+    const BORDER: u32 = 0x00505058;
+    for x in x0..x0 + panel_w {
+        view[y0 * win_w + x] = BORDER;
+        view[(y0 + panel_h - 1) * win_w + x] = BORDER;
+    }
+    for y in y0..y0 + panel_h {
+        view[y * win_w + x0] = BORDER;
+        view[y * win_w + x0 + panel_w - 1] = BORDER;
+    }
+
+    // Text, clipped to the panel.
+    const TEXT: u32 = 0x00f2f2f2;
+    for (li, line) in HELP_LINES.iter().enumerate() {
+        let ty = y0 + PAD + li * LINE_H;
+        for (ci, ch) in line.chars().enumerate() {
+            if !ch.is_ascii() {
+                continue;
+            }
+            let tx = x0 + PAD + ci * COL_W;
+            for (r, bits) in FONT_8X8[ch as usize * 8..ch as usize * 8 + 8].iter().enumerate() {
+                if *bits == 0 {
+                    continue;
+                }
+                let gy = ty + r * SCALE;
+                if gy + SCALE > y0 + panel_h {
+                    continue;
+                }
+                for c in 0..8u32 {
+                    if bits & (0x80 >> c) == 0 {
+                        continue;
+                    }
+                    let gx = tx + c as usize * SCALE;
+                    if gx + SCALE > x0 + panel_w {
+                        break; // further columns are to the right
+                    }
+                    for dy in 0..SCALE {
+                        for dx in 0..SCALE {
+                            view[(gy + dy) * win_w + gx + dx] = TEXT;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
