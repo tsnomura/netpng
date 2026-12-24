@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 use anyhow::{bail, Context};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use dxf::entities::{Entity, EntityType};
 use dxf::{Drawing, Point as DxfPoint, Vector};
 use tiny_skia::{
@@ -15,6 +15,29 @@ const LINE_WIDTH: f32 = 1.0;
 const MAX_PIXELS: u64 = 160_000_000;
 /// Longer canvas side when no size option is given.
 const DEFAULT_LONG_SIDE: u32 = 1024;
+
+const LAYER_PALETTE: [[u8; 3]; 12] = [
+    [31, 119, 180],
+    [214, 39, 40],
+    [44, 160, 44],
+    [217, 95, 2],
+    [148, 103, 189],
+    [0, 150, 165],
+    [199, 21, 133],
+    [140, 86, 75],
+    [127, 127, 0],
+    [23, 86, 155],
+    [178, 34, 34],
+    [70, 130, 90],
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ColorMode {
+    Mono,
+    Auto,
+    Palette,
+    Dxf,
+}
 
 /// Rasterize a DXF drawing to PNG (parsed with the `dxf` crate, rendered
 /// with `tiny-skia`).
@@ -60,6 +83,10 @@ struct Args {
     /// Stroke color, "R,G,B" or "R,G,B,A".
     #[arg(long, default_value = "0,0,0")]
     foreground: String,
+    /// Coloring mode: mono (--foreground only), auto (DXF colors with per-layer
+    /// palette fallback), palette (always per-layer palette), or dxf (DXF colors only).
+    #[arg(long, value_enum, default_value = "mono")]
+    color_mode: ColorMode,
     /// Transparent background (no fill).
     #[arg(long)]
     transparent: bool,
@@ -82,14 +109,15 @@ where
     let drawing = Drawing::load(&mut reader)
         .with_context(|| format!("failed to parse DXF input {input:?}"))?;
 
-    let geoms = collect_drawing(&drawing);
-    if geoms.is_empty() {
+    let items = collect_styled_drawing(&drawing);
+    if items.is_empty() {
         bail!(
             "DXF drawing contains no renderable model-space geometry (LINE, CIRCLE, ARC, \
              ELLIPSE, LWPOLYLINE, POLYLINE, SPLINE, POINT, INSERT)"
         );
     }
 
+    let geoms: Vec<&Geom> = items.iter().map(|i| &i.geom).collect();
     let bbox = bounds(&geoms);
     let xysize = (args.xysize.len() == 2).then(|| (args.xysize[0], args.xysize[1]));
     let (w, h) = canvas_size(xysize, args.width, args.height, bbox.2 - bbox.0, bbox.3 - bbox.1);
@@ -101,16 +129,20 @@ where
     }
 
     let mut pixmap: Pixmap = Pixmap::new(w, h).context("failed to allocate canvas")?;
-    if !args.transparent {
-        let [r, g, b, a] = netpng_core::parse_color(&args.background)?;
-        pixmap.fill(Color::from_rgba8(r, g, b, a));
-    }
-    let [fr, fg, fb, fa] = netpng_core::parse_color(&args.foreground)?;
+    let bg_rgba = if args.transparent {
+        None
+    } else {
+        let rgba = netpng_core::parse_color(&args.background)?;
+        pixmap.fill(Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
+        Some(rgba)
+    };
+    let fg_rgba = netpng_core::parse_color(&args.foreground)?;
+    let light_bg = bg_rgba.is_some_and(|[r, g, b, _]| luma([r, g, b]) >= 128.0);
+    let colors = resolve_colors(&drawing, &items, args.color_mode, fg_rgba, light_bg);
 
     let view = make_view(bbox, w, h, xysize.is_some());
 
     let mut paint = Paint::default();
-    paint.set_color_rgba8(fr, fg, fb, fa);
     let stroke = Stroke {
         width: LINE_WIDTH,
         line_cap: LineCap::Round,
@@ -119,8 +151,9 @@ where
     };
     let id = Transform::identity();
 
-    for g in &geoms {
-        if let Some((path, fill)) = build_path(g, &view) {
+    for (item, [r, g, b, a]) in items.iter().zip(colors) {
+        if let Some((path, fill)) = build_path(&item.geom, &view) {
+            paint.set_color_rgba8(r, g, b, a);
             if fill {
                 pixmap.fill_path(&path, &paint, FillRule::Winding, id, None);
             } else {
@@ -361,37 +394,328 @@ impl Affine {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntityColor {
+    ByLayer,
+    ByBlock,
+    Aci(u8),
+    TrueColor([u8; 3]),
+}
+
+#[derive(Debug)]
+struct StyledGeom {
+    geom: Geom,
+    layer: String,
+    entity_color: EntityColor,
+}
+
+fn luma(rgb: [u8; 3]) -> f32 {
+    0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32
+}
+
+fn color_dist_sq(a: [u8; 3], b: [u8; 3]) -> i32 {
+    let dr = a[0] as i32 - b[0] as i32;
+    let dg = a[1] as i32 - b[1] as i32;
+    let db = a[2] as i32 - b[2] as i32;
+    dr * dr + dg * dg + db * db
+}
+
+fn aci_to_rgb(idx: u8) -> Option<[u8; 3]> {
+    match idx {
+        0 | 7 => None,
+        1 => Some([255, 0, 0]),
+        2 => Some([255, 255, 0]),
+        3 => Some([0, 255, 0]),
+        4 => Some([0, 255, 255]),
+        5 => Some([0, 0, 255]),
+        6 => Some([255, 0, 255]),
+        8 => Some([128, 128, 128]),
+        9 => Some([192, 192, 192]),
+        10..=249 => {
+            let offset = (idx - 10) as usize;
+            let hue_index = offset / 10;
+            let shade = (offset % 10) / 2;
+            let tinted = (offset % 2) == 1;
+            let val = [1.0f32, 0.8, 0.6, 0.5, 0.3][shade];
+            let sat_min = if tinted { 0.5f32 } else { 0.0f32 };
+            let hue = (hue_index as f32) * 15.0;
+            let h = hue / 60.0;
+            let sector = h.floor() as u32 % 6;
+            let f = h - h.floor();
+            let hi = 1.0f32;
+            let lo = sat_min;
+            let rise = sat_min + (1.0 - sat_min) * f;
+            let fall = sat_min + (1.0 - sat_min) * (1.0 - f);
+            let (r, g, b) = match sector {
+                0 => (hi, rise, lo),
+                1 => (fall, hi, lo),
+                2 => (lo, hi, rise),
+                3 => (lo, fall, hi),
+                4 => (rise, lo, hi),
+                _ => (hi, lo, fall),
+            };
+            Some([
+                (r * val * 255.0).round() as u8,
+                (g * val * 255.0).round() as u8,
+                (b * val * 255.0).round() as u8,
+            ])
+        }
+        250 => Some([51, 51, 51]),
+        251 => Some([85, 85, 85]),
+        252 => Some([130, 130, 130]),
+        253 => Some([175, 175, 175]),
+        254 => Some([217, 217, 217]),
+        255 => Some([255, 255, 255]),
+    }
+}
+
+fn adjust_for_light_bg(rgb: [u8; 3]) -> [u8; 3] {
+    let max = rgb[0].max(rgb[1]).max(rgb[2]);
+    let min = rgb[0].min(rgb[1]).min(rgb[2]);
+    let l = luma(rgb);
+    if max - min < 16 && l > 140.0 {
+        return [96, 96, 96];
+    }
+    if l > 125.0 {
+        let scale = 125.0 / l;
+        return [
+            (rgb[0] as f32 * scale).round().clamp(0.0, 255.0) as u8,
+            (rgb[1] as f32 * scale).round().clamp(0.0, 255.0) as u8,
+            (rgb[2] as f32 * scale).round().clamp(0.0, 255.0) as u8,
+        ];
+    }
+    rgb
+}
+
+fn extract_entity_color(e: &Entity) -> EntityColor {
+    let c24 = e.common.color_24_bit;
+    if c24 > 0 {
+        return EntityColor::TrueColor([
+            ((c24 >> 16) & 0xff) as u8,
+            ((c24 >> 8) & 0xff) as u8,
+            (c24 & 0xff) as u8,
+        ]);
+    }
+    if e.common.color.is_by_block() {
+        return EntityColor::ByBlock;
+    }
+    if let Some(idx) = e.common.color.index() {
+        return EntityColor::Aci(idx);
+    }
+    EntityColor::ByLayer
+}
+
+fn resolve_colors(
+    drawing: &Drawing,
+    items: &[StyledGeom],
+    mode: ColorMode,
+    fg_rgba: [u8; 4],
+    light_bg: bool,
+) -> Vec<[u8; 4]> {
+    if mode == ColorMode::Mono {
+        return vec![fg_rgba; items.len()];
+    }
+
+    let alpha = fg_rgba[3];
+    let adjust = |rgb: [u8; 3]| -> [u8; 4] {
+        let [r, g, b] = if light_bg {
+            adjust_for_light_bg(rgb)
+        } else {
+            rgb
+        };
+        [r, g, b, alpha]
+    };
+
+    let mut layer_table: HashMap<String, Option<u8>> = HashMap::new();
+    for layer in drawing.layers() {
+        layer_table.insert(
+            layer.name.to_ascii_lowercase(),
+            layer.color.index().filter(|&i| i != 7),
+        );
+    }
+
+    let mut layer_keys: Vec<String> = Vec::new();
+    let mut layer_order: HashMap<String, usize> = HashMap::new();
+    for item in items {
+        let key = item.layer.to_ascii_lowercase();
+        if !layer_order.contains_key(&key) {
+            layer_order.insert(key.clone(), layer_keys.len());
+            layer_keys.push(key);
+        }
+    }
+
+    if mode == ColorMode::Palette {
+        return items
+            .iter()
+            .map(|item| {
+                let idx = layer_order[&item.layer.to_ascii_lowercase()];
+                let [r, g, b] = LAYER_PALETTE[idx % LAYER_PALETTE.len()];
+                [r, g, b, alpha]
+            })
+            .collect();
+    }
+
+    if mode == ColorMode::Dxf {
+        return items
+            .iter()
+            .map(|item| match item.entity_color {
+                EntityColor::TrueColor(rgb) => adjust(rgb),
+                EntityColor::Aci(idx) => aci_to_rgb(idx).map(adjust).unwrap_or(fg_rgba),
+                EntityColor::ByLayer | EntityColor::ByBlock => layer_table
+                    .get(&item.layer.to_ascii_lowercase())
+                    .copied()
+                    .flatten()
+                    .and_then(aci_to_rgb)
+                    .map(adjust)
+                    .unwrap_or(fg_rgba),
+            })
+            .collect();
+    }
+
+    let mut used_rgbs: Vec<[u8; 3]> = Vec::new();
+    let mut auto_layer_colors: HashMap<String, [u8; 4]> = HashMap::new();
+    for key in &layer_keys {
+        if let Some(rgb) = layer_table
+            .get(key)
+            .copied()
+            .flatten()
+            .and_then(aci_to_rgb)
+        {
+            let rgba = adjust(rgb);
+            auto_layer_colors.insert(key.clone(), rgba);
+            used_rgbs.push([rgba[0], rgba[1], rgba[2]]);
+        }
+    }
+
+    let single_layer_zero = layer_keys.len() == 1 && layer_keys[0] == "0";
+    let mut next_palette = 0usize;
+    for key in &layer_keys {
+        if auto_layer_colors.contains_key(key) {
+            continue;
+        }
+        if single_layer_zero {
+            auto_layer_colors.insert(key.clone(), fg_rgba);
+            continue;
+        }
+        let chosen = (0..LAYER_PALETTE.len())
+            .map(|step| (next_palette + step) % LAYER_PALETTE.len())
+            .find(|&pi| {
+                let candidate = LAYER_PALETTE[pi];
+                used_rgbs
+                    .iter()
+                    .all(|&used| color_dist_sq(candidate, used) >= 60 * 60)
+            })
+            .map(|pi| {
+                next_palette = (pi + 1) % LAYER_PALETTE.len();
+                LAYER_PALETTE[pi]
+            })
+            .unwrap_or_else(|| {
+                let c = LAYER_PALETTE[next_palette % LAYER_PALETTE.len()];
+                next_palette = (next_palette + 1) % LAYER_PALETTE.len();
+                c
+            });
+        used_rgbs.push(chosen);
+        auto_layer_colors.insert(key.clone(), [chosen[0], chosen[1], chosen[2], alpha]);
+    }
+
+    items
+        .iter()
+        .map(|item| match item.entity_color {
+            EntityColor::TrueColor(rgb) => adjust(rgb),
+            EntityColor::Aci(idx) => {
+                if let Some(rgb) = aci_to_rgb(idx) {
+                    adjust(rgb)
+                } else {
+                    auto_layer_colors
+                        .get(&item.layer.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(fg_rgba)
+                }
+            }
+            EntityColor::ByLayer | EntityColor::ByBlock => auto_layer_colors
+                .get(&item.layer.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(fg_rgba),
+        })
+        .collect()
+}
+
 /// Model-space geometry of the whole drawing, with block references
 /// expanded. Paper-space entities (layouts, title blocks) are skipped.
-fn collect_drawing(drawing: &Drawing) -> Vec<Geom> {
-    let mut geoms = Vec::new();
+fn collect_styled_drawing(drawing: &Drawing) -> Vec<StyledGeom> {
+    let mut items = Vec::new();
     let mut visited = HashSet::new();
     for e in drawing.entities().filter(|e| !e.common.is_in_paper_space) {
-        collect_entity(drawing, e, &mut geoms, &Affine::identity(), &mut visited);
+        collect_entity(
+            drawing,
+            e,
+            &mut items,
+            &Affine::identity(),
+            &mut visited,
+            None,
+            EntityColor::ByLayer,
+        );
     }
-    geoms
+    items
+}
+
+#[cfg(test)]
+fn collect_drawing(drawing: &Drawing) -> Vec<Geom> {
+    collect_styled_drawing(drawing)
+        .into_iter()
+        .map(|i| i.geom)
+        .collect()
 }
 
 fn collect_entity(
     drawing: &Drawing,
     e: &Entity,
-    geoms: &mut Vec<Geom>,
+    items: &mut Vec<StyledGeom>,
     xf: &Affine,
     visited: &mut HashSet<String>,
+    inherited_layer: Option<&str>,
+    inherited_color: EntityColor,
 ) {
+    let effective_layer = if (e.common.layer.is_empty() || e.common.layer == "0")
+        && let Some(parent) = inherited_layer
+    {
+        parent
+    } else {
+        e.common.layer.as_str()
+    };
+    let raw_color = extract_entity_color(e);
+    let effective_color = if raw_color == EntityColor::ByBlock {
+        inherited_color
+    } else {
+        raw_color
+    };
+    let push = |items: &mut Vec<StyledGeom>, geom: Geom| {
+        items.push(StyledGeom {
+            geom,
+            layer: effective_layer.to_string(),
+            entity_color: effective_color,
+        });
+    };
+
     match &e.specific {
         EntityType::Line(l) => {
-            geoms.push(Geom::Line(xf.map(l.p1.x, l.p1.y), xf.map(l.p2.x, l.p2.y)));
+            push(
+                items,
+                Geom::Line(xf.map(l.p1.x, l.p1.y), xf.map(l.p2.x, l.p2.y)),
+            );
         }
         EntityType::Circle(c) => {
             let xf = xf.then(&Affine::ocs(&c.normal));
-            geoms.push(Geom::Arc {
-                center: xf.map(c.center.x, c.center.y),
-                major: xf.vec(c.radius, 0.0),
-                minor: xf.vec(0.0, c.radius),
-                t0: 0.0,
-                t1: 2.0 * PI,
-            });
+            push(
+                items,
+                Geom::Arc {
+                    center: xf.map(c.center.x, c.center.y),
+                    major: xf.vec(c.radius, 0.0),
+                    minor: xf.vec(0.0, c.radius),
+                    t0: 0.0,
+                    t1: 2.0 * PI,
+                },
+            );
         }
         EntityType::Arc(a) => {
             let xf = xf.then(&Affine::ocs(&a.normal));
@@ -400,13 +724,16 @@ fn collect_entity(
             if t1 <= t0 {
                 t1 += 2.0 * PI;
             }
-            geoms.push(Geom::Arc {
-                center: xf.map(a.center.x, a.center.y),
-                major: xf.vec(a.radius, 0.0),
-                minor: xf.vec(0.0, a.radius),
-                t0,
-                t1,
-            });
+            push(
+                items,
+                Geom::Arc {
+                    center: xf.map(a.center.x, a.center.y),
+                    major: xf.vec(a.radius, 0.0),
+                    minor: xf.vec(0.0, a.radius),
+                    t0,
+                    t1,
+                },
+            );
         }
         EntityType::Ellipse(el) => {
             // ELLIPSE is in WCS; its parameter runs counterclockwise about
@@ -419,22 +746,28 @@ fn collect_entity(
             if t1 <= t0 {
                 t1 += 2.0 * PI;
             }
-            geoms.push(Geom::Arc {
-                center: xf.map(el.center.x, el.center.y),
-                major: xf.vec(major.0, major.1),
-                minor: xf.vec(mn.0 * k, mn.1 * k),
-                t0,
-                t1,
-            });
+            push(
+                items,
+                Geom::Arc {
+                    center: xf.map(el.center.x, el.center.y),
+                    major: xf.vec(major.0, major.1),
+                    minor: xf.vec(mn.0 * k, mn.1 * k),
+                    t0,
+                    t1,
+                },
+            );
         }
         EntityType::LwPolyline(p) => {
             if p.vertices.len() >= 2 {
                 let xf = xf.then(&Affine::ocs(&p.extrusion_direction));
-                geoms.push(Geom::Poly {
-                    pts: p.vertices.iter().map(|v| xf.map(v.x, v.y)).collect(),
-                    bulges: p.vertices.iter().map(|v| v.bulge).collect(),
-                    closed: (p.flags & 1) != 0,
-                });
+                push(
+                    items,
+                    Geom::Poly {
+                        pts: p.vertices.iter().map(|v| xf.map(v.x, v.y)).collect(),
+                        bulges: p.vertices.iter().map(|v| v.bulge).collect(),
+                        closed: (p.flags & 1) != 0,
+                    },
+                );
             }
         }
         EntityType::Polyline(p) => {
@@ -452,11 +785,14 @@ fn collect_entity(
             // Vertex flag 16 = spline frame control point, not on the curve.
             let verts: Vec<_> = p.vertices().filter(|v| (v.flags & 16) == 0).collect();
             if verts.len() >= 2 {
-                geoms.push(Geom::Poly {
-                    pts: verts.iter().map(|v| xf.map(v.location.x, v.location.y)).collect(),
-                    bulges: verts.iter().map(|v| v.bulge).collect(),
-                    closed: (p.flags & 1) != 0,
-                });
+                push(
+                    items,
+                    Geom::Poly {
+                        pts: verts.iter().map(|v| xf.map(v.location.x, v.location.y)).collect(),
+                        bulges: verts.iter().map(|v| v.bulge).collect(),
+                        closed: (p.flags & 1) != 0,
+                    },
+                );
             }
         }
         EntityType::Spline(s) => {
@@ -467,15 +803,18 @@ fn collect_entity(
                 &s.fit_points
             };
             if src.len() >= 2 {
-                geoms.push(Geom::Poly {
-                    pts: src.iter().map(|v| xf.map(v.x, v.y)).collect(),
-                    bulges: vec![0.0; src.len()],
-                    closed,
-                });
+                push(
+                    items,
+                    Geom::Poly {
+                        pts: src.iter().map(|v| xf.map(v.x, v.y)).collect(),
+                        bulges: vec![0.0; src.len()],
+                        closed,
+                    },
+                );
             }
         }
         EntityType::ModelPoint(p) => {
-            geoms.push(Geom::Dot(xf.map(p.location.x, p.location.y)));
+            push(items, Geom::Dot(xf.map(p.location.x, p.location.y)));
         }
         EntityType::Insert(ins) => {
             let name = ins.name.to_ascii_lowercase();
@@ -507,7 +846,15 @@ fn collect_entity(
                 ))
                 .then(&Affine::translate(-block.base_point.x, -block.base_point.y));
             for be in &block.entities {
-                collect_entity(drawing, be, geoms, &child, visited);
+                collect_entity(
+                    drawing,
+                    be,
+                    items,
+                    &child,
+                    visited,
+                    Some(effective_layer),
+                    effective_color,
+                );
             }
             visited.remove(&name);
         }
@@ -516,7 +863,7 @@ fn collect_entity(
 }
 
 /// (minx, miny, maxx, maxy) over all geometry; curves are sampled.
-fn bounds(geoms: &[Geom]) -> (f64, f64, f64, f64) {
+fn bounds(geoms: &[&Geom]) -> (f64, f64, f64, f64) {
     let mut minx = f64::INFINITY;
     let mut miny = f64::INFINITY;
     let mut maxx = f64::NEG_INFINITY;
@@ -722,10 +1069,13 @@ mod tests {
         (a - b).abs() < 1e-9
     }
 
-    /// Parses a minimal DXF (R2000 header, optional BLOCKS, ENTITIES)
-    /// given as `code\nvalue\n...` pair text.
-    fn load(entities: &str, blocks: &str) -> Drawing {
+    fn load_full(tables: &str, blocks: &str, entities: &str) -> Drawing {
         let mut s = String::from("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n");
+        if !tables.is_empty() {
+            s += "0\nSECTION\n2\nTABLES\n";
+            s += tables;
+            s += "0\nENDSEC\n";
+        }
         if !blocks.is_empty() {
             s += "0\nSECTION\n2\nBLOCKS\n";
             s += blocks;
@@ -735,6 +1085,12 @@ mod tests {
         s += entities;
         s += "0\nENDSEC\n0\nEOF\n";
         Drawing::load(&mut s.as_bytes()).expect("test DXF parses")
+    }
+
+    /// Parses a minimal DXF (R2000 header, optional BLOCKS, ENTITIES)
+    /// given as `code\nvalue\n...` pair text.
+    fn load(entities: &str, blocks: &str) -> Drawing {
+        load_full("", blocks, entities)
     }
 
     fn only_arc(geoms: &[Geom]) -> (P, P, P) {
@@ -989,14 +1345,14 @@ mod tests {
 
     #[test]
     fn bounds_covers_sampled_arc() {
-        let g = vec![Geom::Arc {
+        let g = [Geom::Arc {
             center: pt(0.0, 0.0),
             major: pt(5.0, 0.0),
             minor: pt(0.0, 5.0),
             t0: 0.0,
             t1: PI / 2.0,
         }];
-        let (minx, miny, maxx, maxy) = bounds(&g);
+        let (minx, miny, maxx, maxy) = bounds(&[&g[0]]);
         assert!((minx - 0.0).abs() < 1e-9);
         assert!(miny.abs() < 1e-9);
         assert!((maxx - 5.0).abs() < 1e-9);
@@ -1076,5 +1432,140 @@ mod tests {
         // A single point lands in the middle of the canvas.
         let v = make_view((3.0, 3.0, 3.0, 3.0), 10, 10, false);
         assert_eq!(v.map(3.0, 3.0), (5.0, 5.0));
+    }
+
+    #[test]
+    fn auto_mode_uses_dxf_layer_colors_and_palette_fallback() {
+        let tables = "\
+0\nTABLE\n2\nLAYER\n\
+0\nLAYER\n2\nWALLS\n70\n0\n62\n1\n6\nCONTINUOUS\n\
+0\nLAYER\n2\nA\n70\n0\n62\n7\n6\nCONTINUOUS\n\
+0\nLAYER\n2\nB\n70\n0\n62\n7\n6\nCONTINUOUS\n\
+0\nENDTAB\n";
+        let entities = "\
+0\nLINE\n8\nWALLS\n10\n0\n20\n0\n11\n10\n21\n0\n\
+0\nLINE\n8\nA\n10\n0\n20\n5\n11\n10\n21\n5\n\
+0\nLINE\n8\nB\n10\n0\n20\n10\n11\n10\n21\n10\n";
+        let d = load_full(tables, "", entities);
+        let items = collect_styled_drawing(&d);
+        let colors = resolve_colors(&d, &items, ColorMode::Auto, [0, 0, 0, 255], true);
+        assert_eq!(colors.len(), 3);
+        assert_eq!(colors[0], [255, 0, 0, 255]);
+        assert_ne!(colors[1], colors[2]);
+        assert_ne!(colors[1], [0, 0, 0, 255]);
+        assert_ne!(colors[2], [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn palette_mode_ignores_dxf_colors_and_assigns_distinct_layer_colors() {
+        let tables = "\
+0\nTABLE\n2\nLAYER\n\
+0\nLAYER\n2\nL1\n70\n0\n62\n1\n6\nCONTINUOUS\n\
+0\nLAYER\n2\nL2\n70\n0\n62\n1\n6\nCONTINUOUS\n\
+0\nENDTAB\n";
+        let entities = "\
+0\nLINE\n8\nL1\n10\n0\n20\n0\n11\n10\n21\n0\n\
+0\nLINE\n8\nL2\n10\n0\n20\n5\n11\n10\n21\n5\n";
+        let d = load_full(tables, "", entities);
+        let items = collect_styled_drawing(&d);
+        let colors = resolve_colors(&d, &items, ColorMode::Palette, [0, 0, 0, 255], true);
+        assert_eq!(colors[0], [LAYER_PALETTE[0][0], LAYER_PALETTE[0][1], LAYER_PALETTE[0][2], 255]);
+        assert_eq!(colors[1], [LAYER_PALETTE[1][0], LAYER_PALETTE[1][1], LAYER_PALETTE[1][2], 255]);
+    }
+
+    #[test]
+    fn dxf_mode_uses_entity_true_color_and_aci_and_falls_back_to_fg() {
+        let entities = "\
+0\nLINE\n8\n0\n420\n1122867\n10\n0\n20\n0\n11\n10\n21\n0\n\
+0\nLINE\n8\n0\n62\n5\n10\n0\n20\n5\n11\n10\n21\n5\n\
+0\nLINE\n8\n0\n62\n7\n10\n0\n20\n10\n11\n10\n21\n10\n";
+        let d = load_full("", "", entities);
+        let items = collect_styled_drawing(&d);
+        let fg = [12, 34, 56, 255];
+        let colors = resolve_colors(&d, &items, ColorMode::Dxf, fg, true);
+        assert_eq!(colors[0], [0x11, 0x22, 0x33, 255]);
+        assert_eq!(colors[1], [0, 0, 255, 255]);
+        assert_eq!(colors[2], fg);
+    }
+
+    #[test]
+    fn insert_inherits_layer_and_by_block_color() {
+        let blocks = "\
+0\nBLOCK\n8\n0\n2\nBLK\n70\n0\n10\n0\n20\n0\n30\n0\n3\nBLK\n\
+0\nLINE\n8\n0\n62\n0\n10\n0\n20\n0\n11\n5\n21\n0\n\
+0\nENDBLK\n8\n0\n";
+        let entities = "0\nINSERT\n8\nPARENT\n62\n5\n2\nBLK\n10\n0\n20\n0\n30\n0\n";
+        let d = load_full("", blocks, entities);
+        let items = collect_styled_drawing(&d);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].layer, "PARENT");
+        assert_eq!(items[0].entity_color, EntityColor::Aci(5));
+        let colors = resolve_colors(&d, &items, ColorMode::Dxf, [0, 0, 0, 255], true);
+        assert_eq!(colors[0], [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn light_background_darkens_bright_dxf_colors() {
+        for idx in [2u8, 4u8, 255u8] {
+            let rgb = aci_to_rgb(idx).expect("aci rgb");
+            let adjusted = adjust_for_light_bg(rgb);
+            assert!(
+                luma(adjusted) <= 140.0,
+                "ACI {idx}: adjusted {adjusted:?} has luma {}",
+                luma(adjusted)
+            );
+        }
+    }
+
+    #[test]
+    fn end_to_end_run_renders_multiple_layer_colors() {
+        let dxf = "\
+0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n\
+0\nSECTION\n2\nTABLES\n\
+0\nTABLE\n2\nLAYER\n\
+0\nLAYER\n2\nRED\n70\n0\n62\n1\n6\nCONTINUOUS\n\
+0\nLAYER\n2\nUNCOLORED\n70\n0\n62\n7\n6\nCONTINUOUS\n\
+0\nENDTAB\n\
+0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n\
+0\nLINE\n8\nRED\n10\n0\n20\n0\n11\n100\n21\n0\n\
+0\nLINE\n8\nUNCOLORED\n10\n0\n20\n50\n11\n100\n21\n50\n\
+0\nENDSEC\n0\nEOF\n";
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dxf2png-color-test-{stamp}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let in_path = dir.join("sample.dxf");
+        let out_path = dir.join("sample.png");
+        std::fs::write(&in_path, dxf).expect("write dxf");
+
+        run([
+            "dxf2png",
+            in_path.to_str().expect("in str"),
+            "-o",
+            out_path.to_str().expect("out str"),
+            "-q",
+            "--width",
+            "128",
+            "--color-mode",
+            "auto",
+        ])
+        .expect("run dxf2png");
+
+        let img = netpng_core::read_image(out_path.to_str().expect("out str")).expect("read png");
+        let mut distinct = HashSet::new();
+        for &[r, g, b, _] in img.pixels.as_chunks::<4>().0 {
+            let rgb = [r, g, b];
+            if rgb != [255, 255, 255] && (rgb[0] != rgb[1] || rgb[1] != rgb[2]) {
+                distinct.insert(rgb);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            distinct.len() >= 2,
+            "expected multiple distinct chromatic colors, got {distinct:?}"
+        );
     }
 }
